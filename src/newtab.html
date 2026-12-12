@@ -1,0 +1,37 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Tavrynexo</title><style>
+:root{--bg:#f3f5fc;--card:#fff;--ink:#1b2040;--accent:#0f9f95;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#14172b;--card:#222640;--ink:#eceefa;--accent:#3fd6c4}}
+body{margin:0;font:14px "Segoe UI",Tahoma,sans-serif;background:var(--bg);color:var(--ink);display:flex;flex-direction:column;align-items:center;padding:12vh 16px;gap:28px}
+h1{margin:0;font-size:44px}h1 b{color:var(--accent)}
+input,button{font:inherit;color:inherit;border:2px solid transparent;border-radius:24px;background:var(--card);padding:10px 18px;outline:0}
+input:focus,button:focus-visible{border-color:var(--accent)}
+#q{width:min(600px,85vw);font-size:16px}
+#grid{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;max-width:640px}
+.s{width:96px;position:relative;text-align:center;color:inherit;text-decoration:none;cursor:pointer}
+.s i{display:grid;place-items:center;width:56px;height:56px;margin:0 auto 6px;border-radius:16px;background:var(--card);font:600 22px "Segoe UI";color:var(--accent)}
+.s span{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.s em{position:absolute;top:-6px;inset-inline-end:10px;display:none;font-style:normal}.s:hover em{display:block}
+#f{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}[hidden]{display:none!important}
+</style></head><body>
+<h1><b>T</b>avrynexo</h1>
+<form id="s"><input id="q" autofocus></form>
+<div id="grid"></div>
+<form id="f" hidden><input id="n" required><input id="u" required dir="ltr" placeholder="example.com"><button></button></form>
+<script>
+const [lang,engine]=location.hash.slice(1).split(','),ar=lang!=='en';
+const E={google:'https://www.google.com/search?q=',bing:'https://www.bing.com/search?q=',ddg:'https://duckduckgo.com/?q='};
+document.documentElement.dir=ar?'rtl':'ltr';onhashchange=()=>location.reload();
+q.placeholder=ar?'ابحث في الإنترنت':'Search the web';n.placeholder=ar?'الاسم':'Name';f.querySelector('button').textContent=ar?'إضافة':'Add';
+s.onsubmit=e=>{e.preventDefault();if(q.value.trim())location.href=(E[engine]||E.google)+encodeURIComponent(q.value)};
+let list=[['Google','https://www.google.com'],['YouTube','https://www.youtube.com'],['Wikipedia','https://wikipedia.org'],['GitHub','https://github.com']];
+try{list=JSON.parse(localStorage.getItem('sites'))||list}catch{}
+const save=()=>{localStorage.setItem('sites',JSON.stringify(list));draw()};
+function tile(name,letter,href){const a=document.createElement('a');a.className='s';if(href)a.href=href;
+ const i=document.createElement('i'),t=document.createElement('span');i.textContent=letter;t.textContent=name;a.append(i,t);grid.append(a);return a}
+function draw(){grid.textContent='';
+ list.forEach(([name,url],k)=>{const x=document.createElement('em');x.textContent='✕';
+  x.onclick=e=>{e.preventDefault();list.splice(k,1);save()};tile(name,[...name][0].toUpperCase(),url).append(x)});
+ tile(ar?'إضافة':'Add','+').onclick=()=>{f.hidden=false;n.focus()}}
+f.onsubmit=e=>{e.preventDefault();let v=u.value.trim();if(!/^https?:\/\//i.test(v))v='https://'+v;list.push([n.value.trim(),v]);f.reset();f.hidden=true;save()};
+draw();
+</script></body></html>
