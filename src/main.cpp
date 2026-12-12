@@ -124,6 +124,7 @@ static void SaveSession() {
     std::string s = json{{"urls", urls}, {"active", active}, {"pins", pins}}.dump(-1, ' ', false, json::error_handler_t::replace);
     if (s != last) SetCfg("session", last = s);
 }
+static void Layout();
 static void Push() {
     json j = {{"type", "state"}, {"lang", g_lang}, {"active", g_active}, {"tabs", json::array()},
               {"back", false}, {"forward", false}, {"starred", false}};
