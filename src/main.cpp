@@ -20,13 +20,14 @@ using json = nlohmann::json;
 
 static const std::wstring NT = L"https://home.tavrynexo.example/";
 static std::wstring g_pages;
-constexpr UINT WM_KEYCMD = WM_APP + 1, WM_CLOSETAB = WM_APP + 2, WM_SYNCDONE = WM_APP + 3;
+constexpr UINT WM_KEYCMD = WM_APP + 1, WM_CLOSETAB = WM_APP + 2, WM_SYNCDONE = WM_APP + 3, WM_SHOWMENU = WM_APP + 4, WM_WEBSUGGEST = WM_APP + 5, WM_TABMENU = WM_APP + 6;
 
 struct Tab {
     int id = 0; bool closed = false, loading = false;
     ComPtr<ICoreWebView2Controller> c; ComPtr<ICoreWebView2> w;
     std::wstring title, url, icon;
-    bool priv = false, pinned = false;
+    bool priv = false, pinned = false, started = false, asleep = false;
+    int group = 0; ULONGLONG used = 0;
 };
 
 static HWND g_hwnd;
@@ -35,7 +36,9 @@ static ComPtr<ICoreWebView2Controller> g_uic;
 static ComPtr<ICoreWebView2> g_ui;
 static std::vector<std::shared_ptr<Tab>> g_tabs;
 static int g_active = 0, g_next = 1;
-static bool g_panel = false, g_full = false, g_bar = false;
+static bool g_panel = false, g_full = false, g_bar = false, g_dark = true;
+static int g_drop = 0, g_splitA = 0, g_splitB = 0, g_collapsed = 0;
+static bool g_vert = false;
 static std::vector<std::wstring> g_closed;
 static std::wstring g_local;
 static sqlite3* g_db;
@@ -114,22 +117,36 @@ static std::string Res(const wchar_t* name) {
 }
 static void SaveSession() {
     static std::string last;
-    json urls = json::array(); int active = 0, pins = 0;
+    json urls = json::array(); int active = 0, pins = 0; json groups = json::array();
     for (auto& t : g_tabs) {
         if (t->url.empty() || t->priv) continue;
         pins += t->pinned;
+        groups.push_back(t->group);
         if (t->id == g_active) active = (int)urls.size();
         urls.push_back(IsNewTab(t->url) ? std::string("tavrynexo:newtab") : U8(t->url));
     }
-    std::string s = json{{"urls", urls}, {"active", active}, {"pins", pins}}.dump(-1, ' ', false, json::error_handler_t::replace);
+    std::string s = json{{"urls", urls}, {"active", active}, {"pins", pins}, {"groups", groups}}.dump(-1, ' ', false, json::error_handler_t::replace);
     if (s != last) SetCfg("session", last = s);
 }
+static bool InSplit(int id) { return id == g_splitA || id == g_splitB; }
+template <class T> ComPtr<T> Cast(Tab* t) { ComPtr<T> v; if (t->w) t->w.As(&v); return v; }
 static void Layout();
 static void Push() {
     json j = {{"type", "state"}, {"lang", g_lang}, {"active", g_active}, {"tabs", json::array()},
               {"back", false}, {"forward", false}, {"starred", false}};
     for (auto& t : g_tabs)
         j["tabs"].push_back({{"id", t->id}, {"title", U8(t->title)}, {"url", IsNewTab(t->url) ? std::string() : U8(t->url)}, {"icon", U8(t->icon)}, {"loading", t->loading}, {"priv", t->priv}, {"pinned", t->pinned}});
+    int seen = 0;
+    for (size_t i = 0; i < g_tabs.size(); i++) {
+        Tab* x = g_tabs[i].get(); json& o = j["tabs"][i];
+        BOOL audio = FALSE, muted = FALSE;
+        if (auto w8 = Cast<ICoreWebView2_8>(x)) { w8->get_IsDocumentPlayingAudio(&audio); w8->get_IsMuted(&muted); }
+        o["group"] = x->group; o["asleep"] = x->asleep; o["audio"] = !!audio; o["muted"] = !!muted;
+        o["split"] = g_splitB && InSplit(x->id);
+        o["hidden"] = x->group && (g_collapsed >> x->group & 1) && (seen >> x->group & 1) && x->id != g_active;
+        seen |= 1 << x->group;
+    }
+    j["vert"] = g_vert;
     if (Tab* t = Find(g_active)) {
         BOOL b = FALSE, f = FALSE;
         if (t->w) { t->w->get_CanGoBack(&b); t->w->get_CanGoForward(&f); }
@@ -147,21 +164,37 @@ static void Push() {
     Post(j);
     SaveSession();
 }
+static int Edge() { return g_full || IsZoomed(g_hwnd) ? 0 : MulDiv(4, GetDpiForWindow(g_hwnd), 96); }
 static void Layout() {
     RECT r; GetClientRect(g_hwnd, &r);
-    int bar = g_full ? 0 : MulDiv(g_bar ? 120 : 88, GetDpiForWindow(g_hwnd), 96);
-    if (g_uic) {
-        RECT u = r; if (!g_panel) u.bottom = bar;
-        g_uic->put_Bounds(u); g_uic->put_IsVisible(!g_full);
-    }
+    UINT dpi = GetDpiForWindow(g_hwnd);
+    auto px = [dpi](int v) { return MulDiv(v, dpi, 96); };
+    int drop = g_drop && !g_full && !g_vert ? px(g_drop * 36 + 8) : 0;
+    int bar = g_full ? 0 : px(g_bar ? 120 : 88) + Edge();
+    RECT u = r, area = r;
+    u.top = Edge();
+    if (g_vert && !g_full) {
+        int side = px(270);
+        if (g_lang == "ar") { u.left = r.right - side; area.right = u.left; }
+        else { u.right = side; area.left = side; }
+        area.top = Edge();
+    } else { u.bottom = bar + drop; area.top = bar + drop; area.bottom += drop; }
+    if (g_uic) { g_uic->put_Bounds(g_panel ? RECT{0, Edge(), r.right, r.bottom} : u); g_uic->put_IsVisible(!g_full); }
+    bool split = !g_full && g_splitB && InSplit(g_active);
     for (auto& t : g_tabs) {
         if (!t->c) continue;
-        bool show = t->id == g_active && !g_panel;
-        if (show) { RECT w = r; w.top = bar; t->c->put_Bounds(w); }
+        bool show = !g_panel && (t->id == g_active || (split && InSplit(t->id)));
+        if (show) {
+            RECT w = area;
+            int mid = (area.left + area.right) / 2;
+            if (split) { if (t->id == g_splitA) w.right = mid - 2; else w.left = mid + 2; }
+            t->c->put_Bounds(w); t->asleep = false;
+        }
         t->c->put_IsVisible(show);
     }
 }
-static void Activate(int id) { g_active = id; Layout(); Push(); }
+static void Wake();
+static void Activate(int id) { g_active = id; Wake(); Layout(); Push(); }
 
 static void SetFull(bool on) {
     static WINDOWPLACEMENT wp = {sizeof(wp)};
@@ -269,6 +302,14 @@ static void Wire(Tab* t) {
             }
             return S_OK;
         }).Get(), &tk);
+    t->c->add_GotFocus(Callback<ICoreWebView2FocusChangedEventHandler>(
+        [t](ICoreWebView2Controller*, IUnknown*) -> HRESULT {
+            if (g_splitB && InSplit(t->id) && InSplit(g_active) && g_active != t->id) { g_active = t->id; Push(); }
+            return S_OK;
+        }).Get(), &tk);
+    if (auto w8 = Cast<ICoreWebView2_8>(t))
+        w8->add_IsDocumentPlayingAudioChanged(Callback<ICoreWebView2IsDocumentPlayingAudioChangedEventHandler>(
+            [](ICoreWebView2*, IUnknown*) -> HRESULT { Push(); return S_OK; }).Get(), &tk);
     ComPtr<ICoreWebView2_15> w15;
     if (SUCCEEDED(t->w.As(&w15)))
         w15->add_FaviconChanged(Callback<ICoreWebView2FaviconChangedEventHandler>(
@@ -279,12 +320,8 @@ static void Wire(Tab* t) {
             }).Get(), &tk);
 }
 
-static void NewTab(const std::wstring& url, Ready ready, bool priv) {
-    auto t = std::make_shared<Tab>();
-    t->id = g_next++; t->url = url; t->priv = priv;
-    g_tabs.push_back(t);
-    g_active = t->id; g_panel = false;
-    Post({{"type", "closePanel"}});
+static void Create(std::shared_ptr<Tab> t, Ready ready) {
+    std::wstring url = t->url; bool priv = t->priv; t->started = true;
     auto done = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
         [t, url, ready](HRESULT res, ICoreWebView2Controller* c) -> HRESULT {
             if (FAILED(res) || !c || t->closed) {
@@ -313,12 +350,25 @@ static void NewTab(const std::wstring& url, Ready ready, bool priv) {
     Layout(); Push();
 }
 
+static void NewTab(const std::wstring& url, Ready ready, bool priv) {
+    auto t = std::make_shared<Tab>();
+    t->id = g_next++; t->url = url; t->priv = priv;
+    g_tabs.push_back(t);
+    g_active = t->id; g_panel = false;
+    Post({{"type", "closePanel"}});
+    Create(t, ready);
+}
+// Restored background tabs load only when first opened.
+static void Wake() {
+    for (auto& t : g_tabs) if ((t->id == g_active || (InSplit(g_active) && InSplit(t->id))) && !t->started) Create(t, nullptr);
+}
 static void CloseTab(int id) {
     for (size_t i = 0; i < g_tabs.size(); i++) {
         if (g_tabs[i]->id != id) continue;
         auto t = g_tabs[i];
         if (!t->priv && !t->url.empty()) g_closed.push_back(t->url);
         t->closed = true;
+        if (InSplit(id)) g_splitA = g_splitB = 0;
         if (t->c) t->c->Close();
         g_tabs.erase(g_tabs.begin() + i);
         if (g_tabs.empty()) { SetCfg("session", "{}"); DestroyWindow(g_hwnd); return; }
@@ -330,7 +380,7 @@ static void CloseTab(int id) {
 
 static void ApplyTheme() {
     ComPtr<ICoreWebView2_13> w13; ComPtr<ICoreWebView2Profile> p;
-    std::string v = Cfg("theme", "0");
+    std::string v = Cfg("theme", "2");
     if (g_ui && SUCCEEDED(g_ui.As(&w13)) && SUCCEEDED(w13->get_Profile(&p)))
         p->put_PreferredColorScheme(v == "2" ? COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
             : v == "1" ? COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT : COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO);
@@ -342,13 +392,18 @@ static void Startup() {
     if (Cfg("restore", "1") == "1") try {
         json s = json::parse(Cfg("session", "{}"));
         auto urls = s.value("urls", std::vector<std::string>{});
-        int active = s.value("active", 0), id = 0;
+        int active = s.value("active", 0);
         for (int i = 0; i < (int)urls.size() && i < 30; i++) {
-            NewTab(urls[i] == "tavrynexo:newtab" ? NewTabUrl() : W(urls[i]));
-            g_tabs.back()->pinned = i < s.value("pins", 0);
-            if (i == active) id = g_active;
+            auto t = std::make_shared<Tab>();
+            t->id = g_next++; t->pinned = i < s.value("pins", 0);
+            auto gr = s.value("groups", std::vector<int>{});
+            if (i < (int)gr.size()) t->group = gr[i];
+            bool nt = urls[i] == "tavrynexo:newtab";
+            t->url = nt ? NewTabUrl() : W(urls[i]);
+            t->title = nt ? L"Tavrynexo" : t->url;
+            g_tabs.push_back(t);
         }
-        if (id) Activate(id);
+        if (!g_tabs.empty()) Activate(g_tabs[std::max(0, std::min(active, (int)g_tabs.size() - 1))]->id);
     } catch (const json::exception&) {}
     if (g_tabs.empty()) NewTab(HomeUrl());
 }
@@ -371,7 +426,7 @@ static std::wstring Resolve(std::wstring s) {
 static void SendList(const std::string& kind) {
     if (kind == "settings") {
         Post({{"type", "settings"}, {"home", Cfg("home")}, {"engine", Cfg("engine", "google")},
-              {"theme", Cfg("theme", "0")}, {"restore", Cfg("restore", "1") == "1"}, {"bar", Cfg("bar", "1") == "1"},
+              {"theme", Cfg("theme", "2")}, {"restore", Cfg("restore", "1") == "1"}, {"bar", Cfg("bar", "1") == "1"},
               {"passwords", Cfg("passwords", "1") == "1"}});
         return;
     }
@@ -458,8 +513,35 @@ static bool Extra(const std::string& cmd, const std::string& v, int id, const js
     }
     else if (cmd == "clearall") ClearData();
     else if (cmd == "import") { Import(v); Push(); }
+    else if (cmd == "drop") { g_drop = std::max(0, std::min(id, 8)); Layout(); }
+    else if (cmd == "vert") { g_vert = !g_vert; SetCfg("vert", g_vert ? "1" : "0"); Layout(); Push(); }
+    else if (cmd == "tabmenu") PostMessageW(g_hwnd, WM_TABMENU, id, 0);
+    else if (cmd == "min") ShowWindow(g_hwnd, SW_MINIMIZE);
+    else if (cmd == "max") ShowWindow(g_hwnd, IsZoomed(g_hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+    else if (cmd == "winclose") PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+    else if (cmd == "menu") PostMessageW(g_hwnd, WM_SHOWMENU, 0, 0);
+    else if (cmd == "dark") { g_dark = !v.empty(); InvalidateRect(g_hwnd, nullptr, TRUE); }
     else return false;
     return true;
+}
+static void WebSuggest(const std::string& q) {
+    std::string e = Cfg("engine", "google");
+    std::wstring url = e == "bing" ? L"https://api.bing.com/osjson.aspx?query="
+        : e == "ddg" ? L"https://duckduckgo.com/ac/?type=list&q="
+        : L"https://suggestqueries.google.com/complete/search?client=firefox&ie=utf-8&oe=utf-8&q=";
+    for (unsigned char ch : q) {
+        if (isalnum(ch)) url += (wchar_t)ch;
+        else { wchar_t b[4]; swprintf_s(b, L"%%%02X", ch); url += b; }
+    }
+    std::thread([hwnd = g_hwnd, url, q] {
+        auto r = HttpsRequest(L"GET", url);
+        json a = json::parse(r.body, nullptr, false);
+        if (r.status != 200 || !a.is_array() || a.size() < 2 || !a[1].is_array()) return;
+        json items = json::array();
+        for (auto& x : a[1]) if (x.is_string() && items.size() < 6) items.push_back(x);
+        auto j = std::make_unique<json>(json{{"type", "websuggest"}, {"q", q}, {"items", items}});
+        if (PostMessageW(hwnd, WM_WEBSUGGEST, 0, (LPARAM)j.get())) j.release();
+    }).detach();
 }
 static void OnMessage(const json& m) {
     std::string cmd = m.value("cmd", ""), v = m.value("value", "");
@@ -483,7 +565,8 @@ static void OnMessage(const json& m) {
         for (auto& r : Query("SELECT url,max(title) FROM (SELECT url,title FROM bookmarks UNION ALL SELECT url,title FROM history) "
                              "WHERE instr(lower(url),lower(?1)) OR instr(lower(title),lower(?1)) GROUP BY url ORDER BY count(*) DESC LIMIT 8", {v}))
             items.push_back({{"url", r[0]}, {"title", r[1]}});
-        Post({{"type", "suggest"}, {"items", items}});
+        Post({{"type", "suggest"}, {"q", v}, {"items", items}});
+        if (t && !t->priv && v.find('/') == std::string::npos) WebSuggest(v);
     }
     else if (cmd == "switch") Activate(id);
     else if (cmd == "close") CloseTab(id);
@@ -493,6 +576,7 @@ static void OnMessage(const json& m) {
     else if (cmd == "lang") {
         g_lang = g_lang == "ar" ? "en" : "ar";
         SetCfg("lang", g_lang);
+        Layout();
         RefreshNewTabs();
         Push();
     } else if (w) {
@@ -517,6 +601,10 @@ static void CreateUI() {
             s->put_AreDefaultContextMenusEnabled(FALSE);
             s->put_AreDevToolsEnabled(FALSE);
             s->put_IsZoomControlEnabled(FALSE);
+            ComPtr<ICoreWebView2Settings9> s9;
+            if (SUCCEEDED(s.As(&s9))) s9->put_IsNonClientRegionSupportEnabled(TRUE);
+            ComPtr<ICoreWebView2Controller2> c2;
+            if (SUCCEEDED(g_uic.As(&c2))) c2->put_DefaultBackgroundColor({255, 40, 40, 40});
             HookKeys(c);
             EventRegistrationToken tk;
             // Only the browser's own UI can send commands; web pages have no handler.
@@ -533,6 +621,85 @@ static void CreateUI() {
         }).Get());
 }
 
+static void ShowMenu() {
+    static const wchar_t* items[][3] = {
+        {L"تبويب جديد\tCtrl+T", L"New tab\tCtrl+T", L"new"}, {L"تبويب خفي\tCtrl+Shift+N", L"Private tab\tCtrl+Shift+N", L"private"},
+        {L"إعادة فتح تبويب مغلق\tCtrl+Shift+T", L"Reopen closed tab\tCtrl+Shift+T", L"reopen"},
+        {L"المفضلة", L"Bookmarks", L"p:bookmarks"}, {L"السجل\tCtrl+H", L"History\tCtrl+H", L"p:history"},
+        {L"التنزيلات", L"Downloads", L"downloads"}, {L"الصفحة الرئيسية", L"Home", L"home"},
+        {L"لقطة شاشة", L"Screenshot", L"shot"}, {L"English", L"العربية", L"lang"}, {L"الإعدادات", L"Settings", L"p:settings"},
+        {L"تبويبات عمودية / أفقية", L"Vertical / horizontal tabs", L"vert"}};
+    bool ar = g_lang == "ar";
+    HMENU menu = CreatePopupMenu();
+    for (int i = 0; i < (int)std::size(items); i++) AppendMenuW(menu, MF_STRING, i + 1, items[i][ar ? 0 : 1]);
+    POINT p; GetCursorPos(&p); SetForegroundWindow(g_hwnd);
+    int id = TrackPopupMenu(menu, TPM_RETURNCMD | (ar ? TPM_LAYOUTRTL : 0), p.x, p.y, 0, g_hwnd, nullptr);
+    DestroyMenu(menu);
+    if (!id) return;
+    std::string c = U8(items[id - 1][2]);
+    if (c == "reopen") Reopen();
+    else if (c.rfind("p:", 0) == 0) {
+        if (g_uic) g_uic->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        Post({{"type", "openPanel"}, {"kind", c.substr(2)}});
+    } else OnMessage(json{{"cmd", c}});
+}
+static void SleepTab(Tab* t) {
+    auto w3 = Cast<ICoreWebView2_3>(t);
+    BOOL audio = FALSE;
+    if (auto w8 = Cast<ICoreWebView2_8>(t)) w8->get_IsDocumentPlayingAudio(&audio);
+    if (!w3 || audio || t->loading || t->id == g_active || (InSplit(g_active) && InSplit(t->id))) return;
+    int id = t->id;
+    w3->TrySuspend(Callback<ICoreWebView2TrySuspendCompletedHandler>([id](HRESULT, BOOL ok) -> HRESULT {
+        if (Tab* x = Find(id)) if (ok && id != g_active) { x->asleep = true; Push(); }
+        return S_OK;
+    }).Get());
+}
+static void TabMenu(int id) {
+    Tab* t = Find(id);
+    if (!t) return;
+    bool ar = g_lang == "ar";
+    HMENU m = CreatePopupMenu(), colors = CreatePopupMenu();
+    auto add = [ar](HMENU h, UINT n, const wchar_t* a, const wchar_t* e) { AppendMenuW(h, MF_STRING, n, ar ? a : e); };
+    BOOL muted = FALSE;
+    auto w8 = Cast<ICoreWebView2_8>(t);
+    if (w8) w8->get_IsMuted(&muted);
+    add(m, 1, t->pinned ? L"إلغاء التثبيت" : L"تثبيت", t->pinned ? L"Unpin" : L"Pin");
+    add(m, 2, L"تكرار التبويب", L"Duplicate");
+    add(m, 3, muted ? L"تشغيل الصوت" : L"كتم الصوت", muted ? L"Unmute" : L"Mute");
+    if (id != g_active) { add(m, 4, L"تقسيم الشاشة مع التبويب الحالي", L"Split with current tab"); add(m, 5, L"نوم الآن", L"Sleep now"); }
+    if (g_splitB) add(m, 6, L"إنهاء تقسيم الشاشة", L"End split screen");
+    const wchar_t* names[][2] = {{L"بدون", L"None"}, {L"أزرق", L"Blue"}, {L"أحمر", L"Red"}, {L"أخضر", L"Green"}, {L"أصفر", L"Yellow"}, {L"بنفسجي", L"Purple"}};
+    for (int i = 0; i < 6; i++) add(colors, 100 + i, names[i][0], names[i][1]);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)colors, ar ? L"المجموعة" : L"Group");
+    if (t->group) { add(m, 7, L"طي / فتح المجموعة", L"Collapse / expand group"); add(m, 8, L"إغلاق المجموعة", L"Close group"); }
+    add(m, 9, L"إغلاق", L"Close");
+    add(m, 10, L"إغلاق التبويبات الأخرى", L"Close other tabs");
+    POINT p; GetCursorPos(&p); SetForegroundWindow(g_hwnd);
+    int n = TrackPopupMenu(m, TPM_RETURNCMD | (ar ? TPM_LAYOUTRTL : 0), p.x, p.y, 0, g_hwnd, nullptr);
+    DestroyMenu(m);
+    t = Find(id);
+    if (!n || !t) return;
+    auto arrange = [] {
+        auto key = [](const std::shared_ptr<Tab>& x) { return x->pinned ? 0 : x->group ? x->group : 9; };
+        std::stable_sort(g_tabs.begin(), g_tabs.end(), [&](const std::shared_ptr<Tab>& a, const std::shared_ptr<Tab>& b) { return key(a) < key(b); });
+    };
+    if (n == 1) { t->pinned = !t->pinned; arrange(); }
+    else if (n == 2) NewTab(t->url, nullptr, t->priv);
+    else if (n == 3 && w8) w8->put_IsMuted(!muted);
+    else if (n == 4) { g_splitA = g_active; g_splitB = id; Activate(g_active); }
+    else if (n == 5) SleepTab(t);
+    else if (n == 6) { g_splitA = g_splitB = 0; Layout(); }
+    else if (n == 7) g_collapsed ^= 1 << t->group;
+    else if (n == 9) CloseTab(id);
+    else if (n == 8 || n == 10) {
+        std::vector<int> ids;
+        int group = t->group;
+        for (auto& x : g_tabs) if (n == 8 ? x->group == group : x->id != id) ids.push_back(x->id);
+        for (int x : ids) CloseTab(x);
+    }
+    else if (n >= 100) { t->group = n - 100; arrange(); }
+    if (!g_tabs.empty()) Push();
+}
 static LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_SIZE: if (wp != SIZE_MINIMIZED) Layout(); return 0;
@@ -558,6 +725,42 @@ static LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         Push();
         Post({{"type", "synced"}, {"action", r->action}, {"error", r->error}, {"added", added}});
+        return 0;
+    }
+    case WM_NCCALCSIZE:
+        if (wp && !g_full) {
+            auto p = (NCCALCSIZE_PARAMS*)lp;
+            LONG top = p->rgrc[0].top;
+            DefWindowProcW(h, msg, wp, lp);
+            UINT dpi = GetDpiForWindow(h);
+            p->rgrc[0].top = top + (IsZoomed(h) ? GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) : 0);
+            return 0;
+        }
+        break;
+    case WM_NCHITTEST: {
+        LRESULT hit = DefWindowProcW(h, msg, wp, lp);
+        POINT p = {(short)LOWORD(lp), (short)HIWORD(lp)}; ScreenToClient(h, &p);
+        return hit == HTCLIENT && p.y < Edge() ? HTTOP : hit;
+    }
+    case WM_ERASEBKGND: {
+        RECT r; GetClientRect(h, &r);
+        HBRUSH b = CreateSolidBrush(g_dark ? RGB(40, 40, 40) : RGB(222, 225, 230));
+        FillRect((HDC)wp, &r, b); DeleteObject(b);
+        return 1;
+    }
+    case WM_SHOWMENU: ShowMenu(); return 0;
+    case WM_WEBSUGGEST: {
+        std::unique_ptr<json> j((json*)lp);
+        Post(*j);
+        return 0;
+    }
+    case WM_TABMENU: TabMenu((int)wp); return 0;
+    case WM_TIMER: {
+        ULONGLONG now = GetTickCount64();
+        for (auto& t : g_tabs) {
+            if (t->id == g_active || InSplit(t->id) || !t->used) t->used = now;
+            else if (!t->asleep && now - t->used > 300000) SleepTab(t.get());
+        }
         return 0;
     }
     case WM_CLOSETAB: CloseTab((int)wp); return 0;
@@ -597,6 +800,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     CreateDirectoryW(g_pages.c_str(), nullptr);
     std::ofstream(g_pages + L"\\newtab.html", std::ios::binary) << Res(L"NEWTAB");
 
+    g_vert = Cfg("vert") == "1";
     WNDCLASSW wc = {};
     wc.lpfnWndProc = Proc; wc.hInstance = hi; wc.lpszClassName = L"TavrynexoWindow";
     wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
@@ -605,7 +809,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     RegisterClassW(&wc);
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Tavrynexo Browser", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, nullptr, nullptr, hi, nullptr);
+    SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     ShowWindow(g_hwnd, show);
+    SetTimer(g_hwnd, 1, 60000, nullptr);
 
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, (dir + L"\\Profile").c_str(), nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
