@@ -52,6 +52,8 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 .vert #strip{order:5;flex:1;min-height:0;height:auto;flex-direction:column;align-items:stretch;overflow-y:auto;padding:6px}
 .vert .tab{flex:0 0 34px;border-radius:8px}.vert #strip>button{align-self:center}
 .vert #panel{position:fixed;inset:0;background:var(--bar);z-index:2}
+#lock{position:fixed;inset:0;z-index:9;background:var(--bar);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px}
+#lock input,.pw{font:inherit;color:inherit;background:var(--soft);border:0;border-radius:8px;padding:10px;width:260px;margin-inline-end:8px}
 [hidden]{display:none!important}
 </style></head><body>
 <div id="top"><div id="strip"></div>
@@ -59,7 +61,7 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 <div id="tools">
 <button class="mir" data-c="back" data-i="back"></button><button class="mir" data-c="forward" data-i="fwd"></button><button data-c="reload" id="reload" data-i="reload"></button>
 <div id="pill"><i data-i="search"></i><input id="addr" dir="auto" spellcheck="false"><button data-c="zoom" id="zoom" hidden></button><button data-c="star" id="star" data-i="star"></button></div>
-<button data-c="shield" id="shield" data-i="shield"></button><button data-c="downloads" data-i="down"></button><button data-p="settings" data-i="user"></button><button data-c="menu" data-i="dots"></button>
+<button data-c="shield" id="shield" data-i="shield"></button><button data-p="downloads" data-i="down" id="dlb"></button><button data-p="settings" data-i="user"></button><button data-c="menu" data-i="dots"></button>
 </div>
 <div id="marks" hidden></div>
 <div id="panel" hidden><header><h2></h2><button id="clear"></button><button id="x" data-i="x"></button></header><div id="list"></div>
@@ -130,13 +132,14 @@ const addr=$('#addr'),form=$('#form'),drop=el('div');drop.id='drop';$('#tools').
 let local=[],web=[],rows=[],sel=-1,timer;
 function paint(){
  rows=addr.value.trim()&&document.activeElement===addr?[...local.slice(0,web.length?3:8).map(i=>({v:i.url,t:i.title||i.url,s:i.url,i:'clock'})),...web.map(w=>({v:w,t:w,s:'',i:'search'}))].slice(0,8):[];
+ const c=document.activeElement===addr?calc(addr.value):null;if(c!==null)rows=[{v:String(c),t:'= '+c,s:'',i:'search',c:1}];
  sel=-1;drop.textContent='';
  for(const r of rows){const d=el('div','sg');d.innerHTML=icon(r.i);d.append(el('b','',r.t),el('small','',r.s));
-  d.onmousedown=e=>{e.preventDefault();openPanel('');send('go',{value:r.v});addr.blur()};drop.append(d)}
+  d.onmousedown=e=>{e.preventDefault();if(r.c){addr.value=r.v;return hide()}openPanel('');send('go',{value:r.v});addr.blur()};drop.append(d)}
  send('drop',{id:rows.length});
 }
 function hide(){clearTimeout(timer);local=[];web=[];paint()}
-addr.addEventListener('input',()=>{clearTimeout(timer);const v=addr.value.trim();if(!v)return hide();web=[];timer=setTimeout(()=>send('suggest',{value:v}),150)});
+addr.addEventListener('input',()=>{clearTimeout(timer);const v=addr.value.trim();if(!v)return hide();web=[];if(calc(v)!==null){local=[];return paint()}timer=setTimeout(()=>send('suggest',{value:v}),150)});
 addr.addEventListener('blur',hide);
 addr.addEventListener('keydown',e=>{
  if(e.key==='Escape'||e.key==='Enter')return hide();
@@ -195,5 +198,58 @@ chrome.webview.addEventListener('message',({data:m})=>{
 Object.assign(T.ar,{min:'تصغير',max:'تكبير',winclose:'إغلاق',menu:'القائمة'});
 Object.assign(T.en,{min:'Minimize',max:'Maximize',winclose:'Close',menu:'Menu'});
 const mq=matchMedia('(prefers-color-scheme:dark)'),dark=()=>send('dark',{value:mq.matches?'1':''});mq.onchange=dark;dark();
+T.ar.later='اقرأ لاحقاً';T.en.later='Read later';
+chrome.webview.addEventListener('message',({data:m})=>{
+ if(m.type!=='list'||m.kind!=='later')return;
+ document.querySelectorAll('#list .row').forEach((r,i)=>{const b=btn('x',L.close,()=>send('unlater',{value:m.items[i].url}));b.style.float='inline-end';r.prepend(b)});
+});
+function calc(v){const x=v.replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).trim();
+ if(!/^[\d\s.+\-*\/()%^]+$/.test(x)||!/\d\s*[+\-*\/%^]\s*[\d(]/.test(x)||x.includes('//'))return null;
+ try{const r=Function('return('+x.replace(/\^/g,'**')+')')();return Number.isFinite(r)?+r.toFixed(10):null}catch{return null}}
+Object.assign(T.ar,{qr:'رمز QR',noqr:'افتح صفحة موقع أولاً',ext:'الإضافات',add:'إضافة من مجلد',extNote:'اختر مجلد إضافة يحتوي manifest.json. أيقونات الإضافات ونوافذها لا تظهر.',off:'متوقفة',ex:{toggle:'تشغيل/إيقاف',remove:'حذف'},dl:{pause:'إيقاف مؤقت',resume:'استئناف',cancel:'إلغاء',open:'فتح',folder:'المجلد'}});
+Object.assign(T.en,{qr:'QR code',noqr:'Open a web page first',ext:'Extensions',add:'Add from folder',extNote:'Pick an extension folder containing manifest.json. Extension icons and popups are not shown.',off:'off',ex:{toggle:'On/Off',remove:'Remove'},dl:{pause:'Pause',resume:'Resume',cancel:'Cancel',open:'Open',folder:'Folder'}});
+function head(title){$('#panel h2').textContent=title;$('#clear').hidden=true;form.hidden=true;const l=$('#list');l.hidden=false;l.textContent='';return l}
+const act=(label,f)=>{const b=el('button','act',label);b.onclick=f;return b};
+chrome.webview.addEventListener('message',({data:m})=>{
+ if(m.type==='state')$('#dlb').className=m.dl?'on-star':'';
+ if(m.type!==(panel==='downloads'?'downloads':panel))return;
+ if(panel==='downloads'){const list=head(L.downloads),mb=v=>(v/1048576).toFixed(1)+' MB';
+  if(!m.items.length)list.append(el('p','',L.empty));
+  m.items.forEach((d,i)=>{const r=el('div','row',d.path.split('\\').pop());
+   r.append(el('small','',mb(d.got)+(d.state===2?' ✓':d.total>0?' / '+mb(d.total):'')));
+   for(const a of d.state===0?['pause','cancel']:d.state===2?['open','folder']:d.resume?['resume','cancel']:[])r.append(act(L.dl[a],()=>send('dl',{id:i,value:a})));
+   list.append(r)})}
+ else if(panel==='ext'){const list=head(L.ext);list.append(act(L.add,()=>send('ext',{value:'add'})),el('p','',L.extNote));
+  for(const x of m.items){const r=el('div','row',x.name+(x.on?'':' ('+L.off+')'));
+   for(const a of ['toggle','remove'])r.append(act(L.ex[a],()=>send('ext',{value:a,eid:x.id})));list.append(r)}}
+ else if(panel==='qr'){const list=head(L.qr);if(!m.size)return list.append(el('p','',L.noqr));
+  let d='';[...m.cells].forEach((c,i)=>{if(c==='1')d+=`M${i%m.size+4} ${(i/m.size|0)+4}h1v1h-1z`});
+  const n=m.size+8;list.insertAdjacentHTML('beforeend',`<svg viewBox="0 0 ${n} ${n}" style="width:280px;height:280px;background:#fff;fill:#000;stroke:none"><path d="${d}"/></svg>`);
+  list.append(el('p','',m.url))}
+});
+Object.assign(T.ar,{privacy:'الخصوصية',opts:{wipe:'مسح السجل والكوكيز والكاش عند الإغلاق',https:'فرض HTTPS','block:1':'منع الميكروفون دائماً','block:2':'منع الكاميرا دائماً','block:3':'منع الموقع الجغرافي دائماً','block:4':'منع الإشعارات دائماً'},newpw:'كلمة مرور جديدة للقفل',setpw:'حفظ كلمة المرور',nolock:'إلغاء القفل',short:'أربعة أحرف على الأقل',saved:'أذونات المواقع المحفوظة',reset:'إزالة',kinds:['أخرى','الميكروفون','الكاميرا','الموقع','الإشعارات'],allow:'مسموح',deny:'ممنوع',locked:'المتصفح مقفل',wrong:'كلمة المرور خاطئة',unlock:'فتح'});
+Object.assign(T.en,{privacy:'Privacy',opts:{wipe:'Clear history, cookies and cache on exit',https:'Force HTTPS','block:1':'Always block microphone','block:2':'Always block camera','block:3':'Always block location','block:4':'Always block notifications'},newpw:'New lock password',setpw:'Save password',nolock:'Remove lock',short:'At least 4 characters',saved:'Saved site permissions',reset:'Remove',kinds:['Other','Microphone','Camera','Location','Notifications'],allow:'allowed',deny:'blocked',locked:'Browser locked',wrong:'Wrong password',unlock:'Unlock'});
+const lock=el('div');lock.id='lock';lock.hidden=true;document.body.append(lock);
+const msg=el('h2'),pin=el('input');pin.type='password';
+const submit=()=>{if(pin.value)send('unlock',{value:pin.value});pin.value=''};
+const ok=act('',submit),quit=act('',()=>send('winclose'));
+lock.append(msg,pin,ok,quit);pin.onkeydown=e=>{if(e.key==='Enter')submit()};
+chrome.webview.addEventListener('message',({data:m})=>{
+ if(m.type==='lock'){
+  if(!m.on){lock.hidden=true;return}
+  const l=T[m.lang]||T.ar;document.documentElement.dir=m.lang==='en'?'ltr':'rtl';
+  msg.textContent=m.error?l.wrong:l.locked;ok.textContent=l.unlock;quit.textContent=l.winclose;
+  if(lock.hidden){lock.hidden=false;panel='';$('#panel').hidden=true;hide();pin.focus()}
+ }
+ else if(m.type==='privacy'&&panel==='privacy'){const list=head(L.privacy);
+  for(const [k,label] of Object.entries(L.opts)){const r=el('label','row',label),c=el('input');c.type='checkbox';c.checked=m[k];c.onchange=()=>send('opt',{value:k,id:+c.checked});r.prepend(c);list.append(r)}
+  const i=el('input','pw');i.type='password';i.placeholder=L.newpw;
+  list.append(i,act(L.setpw,()=>i.value.length<4?alert(L.short):send('setlock',{value:i.value})));
+  if(m.locked)list.append(act(L.nolock,()=>send('setlock',{value:''})));
+  list.append(act(L.saved,()=>openPanel('perms')))}
+ else if(m.type==='perms'&&panel==='perms'){const list=head(L.saved);
+  if(!m.items.length)list.append(el('p','',L.empty));
+  for(const p of m.items){const r=el('div','row',p.origin);r.append(el('small','',(L.kinds[p.kind]||L.kinds[0])+': '+(p.allow?L.allow:L.deny)),act(L.reset,()=>send('perm',{value:p.origin,id:p.kind})));list.append(r)}}
+});
 send('ready');
 </script></body></html>

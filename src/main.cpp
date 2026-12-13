@@ -1,8 +1,14 @@
 #include <windows.h>
 #include <shlobj.h>
+#include <appmodel.h>
 #include <shlwapi.h>
 #include <wrl.h>
 #include <WebView2.h>
+#include <WebView2EnvironmentOptions.h>
+#include "qrcodegen.hpp"
+#pragma comment(lib, "crypt32.lib")
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
 #include <sqlite3.h>
 #include <nlohmann/json.hpp>
 #include "sync.h"
@@ -20,7 +26,7 @@ using json = nlohmann::json;
 
 static const std::wstring NT = L"https://home.tavrynexo.example/";
 static std::wstring g_pages;
-constexpr UINT WM_KEYCMD = WM_APP + 1, WM_CLOSETAB = WM_APP + 2, WM_SYNCDONE = WM_APP + 3, WM_SHOWMENU = WM_APP + 4, WM_WEBSUGGEST = WM_APP + 5, WM_TABMENU = WM_APP + 6;
+constexpr UINT WM_KEYCMD = WM_APP + 1, WM_CLOSETAB = WM_APP + 2, WM_SYNCDONE = WM_APP + 3, WM_SHOWMENU = WM_APP + 4, WM_WEBSUGGEST = WM_APP + 5, WM_TABMENU = WM_APP + 6, WM_EXTADD = WM_APP + 7;
 
 struct Tab {
     int id = 0; bool closed = false, loading = false;
@@ -38,7 +44,9 @@ static std::vector<std::shared_ptr<Tab>> g_tabs;
 static int g_active = 0, g_next = 1;
 static bool g_panel = false, g_full = false, g_bar = false, g_dark = true;
 static int g_drop = 0, g_splitA = 0, g_splitB = 0, g_collapsed = 0;
-static bool g_vert = false;
+static bool g_vert = false, g_notes = false;
+static HWND g_note;
+static bool g_locked = false, g_wiping = false;
 static std::vector<std::wstring> g_closed;
 static std::wstring g_local;
 static sqlite3* g_db;
@@ -116,6 +124,7 @@ static std::string Res(const wchar_t* name) {
     return std::string((const char*)LockResource(LoadResource(nullptr, r)), SizeofResource(nullptr, r));
 }
 static void SaveSession() {
+    if (g_wiping) return;
     static std::string last;
     json urls = json::array(); int active = 0, pins = 0; json groups = json::array();
     for (auto& t : g_tabs) {
@@ -130,8 +139,20 @@ static void SaveSession() {
 }
 static bool InSplit(int id) { return id == g_splitA || id == g_splitB; }
 template <class T> ComPtr<T> Cast(Tab* t) { ComPtr<T> v; if (t->w) t->w.As(&v); return v; }
+static std::vector<ComPtr<ICoreWebView2DownloadOperation>> g_dl;
+static void SendDownloads() {
+    json items = json::array();
+    for (auto& d : g_dl) {
+        INT64 got = 0, total = 0; BOOL resume = FALSE; COREWEBVIEW2_DOWNLOAD_STATE st;
+        d->get_BytesReceived(&got); d->get_TotalBytesToReceive(&total); d->get_State(&st); d->get_CanResume(&resume);
+        items.push_back({{"path", U8(Str(d.Get(), &ICoreWebView2DownloadOperation::get_ResultFilePath))},
+                         {"got", got}, {"total", total}, {"state", (int)st}, {"resume", !!resume}});
+    }
+    Post({{"type", "downloads"}, {"items", items}});
+}
 static void Layout();
 static void Push() {
+    if (g_locked) { Post({{"type", "lock"}, {"on", true}, {"lang", g_lang}}); return; }
     json j = {{"type", "state"}, {"lang", g_lang}, {"active", g_active}, {"tabs", json::array()},
               {"back", false}, {"forward", false}, {"starred", false}};
     for (auto& t : g_tabs)
@@ -146,6 +167,8 @@ static void Push() {
         o["hidden"] = x->group && (g_collapsed >> x->group & 1) && (seen >> x->group & 1) && x->id != g_active;
         seen |= 1 << x->group;
     }
+    j["dl"] = std::count_if(g_dl.begin(), g_dl.end(), [](auto& d) {
+        COREWEBVIEW2_DOWNLOAD_STATE s; d->get_State(&s); return s == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS; });
     j["vert"] = g_vert;
     if (Tab* t = Find(g_active)) {
         BOOL b = FALSE, f = FALSE;
@@ -179,11 +202,23 @@ static void Layout() {
         else { u.right = side; area.left = side; }
         area.top = Edge();
     } else { u.bottom = bar + drop; area.top = bar + drop; area.bottom += drop; }
-    if (g_uic) { g_uic->put_Bounds(g_panel ? RECT{0, Edge(), r.right, r.bottom} : u); g_uic->put_IsVisible(!g_full); }
+    if (g_uic) { g_uic->put_Bounds(g_panel || g_locked ? RECT{0, Edge(), r.right, r.bottom} : u); g_uic->put_IsVisible(!g_full); }
+    if (g_note) {
+        bool notes = g_notes && !g_panel && !g_full && !g_locked, ar = g_lang == "ar";
+        if (notes) {
+            RECT n = area; n.bottom = r.bottom;
+            if (ar) { n.right = n.left + px(300); area.left = n.right + 1; }
+            else { n.left = n.right - px(300); area.right = n.left - 1; }
+            SetWindowLongW(g_note, GWL_EXSTYLE, ar ? WS_EX_RIGHT | WS_EX_RTLREADING | WS_EX_LEFTSCROLLBAR : 0);
+            SetWindowPos(g_note, HWND_TOP, n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            InvalidateRect(g_note, nullptr, TRUE);
+        }
+        ShowWindow(g_note, notes ? SW_SHOWNA : SW_HIDE);
+    }
     bool split = !g_full && g_splitB && InSplit(g_active);
     for (auto& t : g_tabs) {
         if (!t->c) continue;
-        bool show = !g_panel && (t->id == g_active || (split && InSplit(t->id)));
+        bool show = !g_panel && !g_locked && (t->id == g_active || (split && InSplit(t->id)));
         if (show) {
             RECT w = area;
             int mid = (area.left + area.right) / 2;
@@ -245,7 +280,15 @@ static void Wire(Tab* t) {
     EventRegistrationToken tk;
     auto w = t->w.Get();
     w->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
-        [t](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*) -> HRESULT {
+        [t](ICoreWebView2* s, ICoreWebView2NavigationStartingEventArgs* a) -> HRESULT {
+            std::wstring u = Str(a, &ICoreWebView2NavigationStartingEventArgs::get_Uri);
+            BOOL redirected = FALSE; a->get_IsRedirected(&redirected);
+            if (!redirected && u.rfind(L"http://", 0) == 0 && Cfg("https", "1") == "1") {
+                auto h = Host(u);
+                if (h.find('.') != std::string::npos && h.rfind("127.", 0) && h.rfind("192.168.", 0) && h.rfind("10.", 0)) {
+                    a->put_Cancel(TRUE); s->Navigate((L"https://" + u.substr(7)).c_str()); return S_OK;
+                }
+            }
             t->loading = true; t->icon.clear(); Push(); return S_OK;
         }).Get(), &tk);
     w->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
@@ -310,6 +353,29 @@ static void Wire(Tab* t) {
     if (auto w8 = Cast<ICoreWebView2_8>(t))
         w8->add_IsDocumentPlayingAudioChanged(Callback<ICoreWebView2IsDocumentPlayingAudioChangedEventHandler>(
             [](ICoreWebView2*, IUnknown*) -> HRESULT { Push(); return S_OK; }).Get(), &tk);
+    if (auto w4 = Cast<ICoreWebView2_4>(t))
+        w4->add_DownloadStarting(Callback<ICoreWebView2DownloadStartingEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* a) -> HRESULT {
+                ComPtr<ICoreWebView2DownloadOperation> op;
+                if (FAILED(a->get_DownloadOperation(&op)) || !op) return S_OK;
+                a->put_Handled(TRUE); g_dl.push_back(op);
+                EventRegistrationToken k;
+                op->add_BytesReceivedChanged(Callback<ICoreWebView2BytesReceivedChangedEventHandler>(
+                    [](ICoreWebView2DownloadOperation*, IUnknown*) -> HRESULT {
+                        static ULONGLONG last = 0;
+                        if (GetTickCount64() - last > 400) { last = GetTickCount64(); SendDownloads(); }
+                        return S_OK;
+                    }).Get(), &k);
+                op->add_StateChanged(Callback<ICoreWebView2StateChangedEventHandler>(
+                    [](ICoreWebView2DownloadOperation*, IUnknown*) -> HRESULT { SendDownloads(); Push(); return S_OK; }).Get(), &k);
+                Push(); return S_OK;
+            }).Get(), &tk);
+    w->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>(
+        [](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* a) -> HRESULT {
+            COREWEBVIEW2_PERMISSION_KIND k; a->get_PermissionKind(&k);
+            if (Cfg("block:" + std::to_string((int)k)) == "1") a->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+            return S_OK;
+        }).Get(), &tk);
     ComPtr<ICoreWebView2_15> w15;
     if (SUCCEEDED(t->w.As(&w15)))
         w15->add_FaviconChanged(Callback<ICoreWebView2FaviconChangedEventHandler>(
@@ -371,7 +437,7 @@ static void CloseTab(int id) {
         if (InSplit(id)) g_splitA = g_splitB = 0;
         if (t->c) t->c->Close();
         g_tabs.erase(g_tabs.begin() + i);
-        if (g_tabs.empty()) { SetCfg("session", "{}"); DestroyWindow(g_hwnd); return; }
+        if (g_tabs.empty()) { SetCfg("session", "{}"); PostMessageW(g_hwnd, WM_CLOSE, 0, 0); return; }
         SetFull(false);
         Activate(g_active == id ? g_tabs[std::min(i, g_tabs.size() - 1)]->id : g_active);
         return;
@@ -423,7 +489,174 @@ static std::wstring Resolve(std::wstring s) {
     return q;
 }
 
+static void DownloadAction(int i, const std::string& a) {
+    if (i < 0 || i >= (int)g_dl.size()) return;
+    auto d = g_dl[i];
+    if (a == "pause") d->Pause();
+    else if (a == "resume") d->Resume();
+    else if (a == "cancel") d->Cancel();
+    else {
+        std::wstring f = Str(d.Get(), &ICoreWebView2DownloadOperation::get_ResultFilePath);
+        if (a == "open") ShellExecuteW(g_hwnd, L"open", f.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        else ShellExecuteW(g_hwnd, L"open", L"explorer.exe", (L"/select,\"" + f + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    }
+    SendDownloads();
+}
+static void Extensions(const std::string& action, const std::string& eid) {
+    ComPtr<ICoreWebView2_13> w13; ComPtr<ICoreWebView2Profile> p; ComPtr<ICoreWebView2Profile7> p7;
+    if (!g_ui || FAILED(g_ui.As(&w13)) || FAILED(w13->get_Profile(&p)) || FAILED(p.As(&p7))) return;
+    if (action == "add") {
+        BROWSEINFOW bi = {};
+        bi.hwndOwner = g_hwnd; bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        PIDLIST_ABSOLUTE pid = SHBrowseForFolderW(&bi);
+        if (!pid) return;
+        wchar_t dir[MAX_PATH];
+        BOOL ok = SHGetPathFromIDListW(pid, dir);
+        CoTaskMemFree(pid);
+        if (ok) p7->AddBrowserExtension(dir, Callback<ICoreWebView2ProfileAddBrowserExtensionCompletedHandler>(
+            [](HRESULT hr, ICoreWebView2BrowserExtension*) -> HRESULT {
+                MessageBoxW(g_hwnd, SUCCEEDED(hr) ? L"✓" : L"✗ manifest.json", L"Tavrynexo Browser", MB_OK);
+                Extensions("list", ""); return S_OK;
+            }).Get());
+        return;
+    }
+    p7->GetBrowserExtensions(Callback<ICoreWebView2ProfileGetBrowserExtensionsCompletedHandler>(
+        [action, eid](HRESULT, ICoreWebView2BrowserExtensionList* list) -> HRESULT {
+            UINT n = 0;
+            if (list) list->get_Count(&n);
+            json items = json::array();
+            for (UINT i = 0; i < n; i++) {
+                ComPtr<ICoreWebView2BrowserExtension> x;
+                if (FAILED(list->GetValueAtIndex(i, &x))) continue;
+                std::string id = U8(Str(x.Get(), &ICoreWebView2BrowserExtension::get_Id));
+                BOOL on = FALSE; x->get_IsEnabled(&on);
+                if (action == "toggle" && id == eid)
+                    x->Enable(!on, Callback<ICoreWebView2BrowserExtensionEnableCompletedHandler>(
+                        [](HRESULT) -> HRESULT { Extensions("list", ""); return S_OK; }).Get());
+                if (action == "remove" && id == eid)
+                    x->Remove(Callback<ICoreWebView2BrowserExtensionRemoveCompletedHandler>(
+                        [](HRESULT) -> HRESULT { Extensions("list", ""); return S_OK; }).Get());
+                items.push_back({{"id", id}, {"name", U8(Str(x.Get(), &ICoreWebView2BrowserExtension::get_Name))}, {"on", !!on}});
+            }
+            if (action == "list") Post({{"type", "ext"}, {"items", items}});
+            return S_OK;
+        }).Get());
+}
+static void Translate() {
+    Tab* t = Find(g_active);
+    if (!t || !t->w || t->url.rfind(L"http", 0) != 0 || IsNewTab(t->url)) return;
+    std::wstring url = L"https://translate.google.com/translate?sl=auto&tl=" + W(g_lang) + L"&u=";
+    for (unsigned char ch : U8(t->url)) {
+        if (isalnum(ch)) url += (wchar_t)ch;
+        else { wchar_t b[4]; swprintf_s(b, L"%%%02X", ch); url += b; }
+    }
+    t->w->Navigate(url.c_str());
+}
+static void FullShot() {
+    Tab* t = Find(g_active);
+    if (!t || !t->w || g_panel) return;
+    ComPtr<ICoreWebView2> w = t->w;
+    w->CallDevToolsProtocolMethod(L"Page.getLayoutMetrics", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+        [w](HRESULT hr, LPCWSTR res) -> HRESULT {
+            json m = json::parse(U8(res ? res : L"{}"), nullptr, false);
+            if (FAILED(hr) || !m.is_object() || !m.contains("cssContentSize")) return S_OK;
+            json size = m["cssContentSize"];
+            json params = {{"format", "png"}, {"captureBeyondViewport", true},
+                {"clip", {{"x", 0}, {"y", 0}, {"width", size.value("width", 0.0)},
+                          {"height", std::min(size.value("height", 0.0), 16000.0)}, {"scale", 1}}}};
+            w->CallDevToolsProtocolMethod(L"Page.captureScreenshot", W(params.dump()).c_str(),
+                Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>([](HRESULT hr, LPCWSTR res) -> HRESULT {
+                    json d = json::parse(U8(res ? res : L"{}"), nullptr, false);
+                    std::string b64 = d.is_object() ? d.value("data", "") : "";
+                    DWORD n = 0; PWSTR pics = nullptr;
+                    if (FAILED(hr) || b64.empty() || !CryptStringToBinaryA(b64.c_str(), 0, CRYPT_STRING_BASE64, nullptr, &n, nullptr, nullptr)) return S_OK;
+                    std::string png(n, 0);
+                    CryptStringToBinaryA(b64.c_str(), 0, CRYPT_STRING_BASE64, (BYTE*)&png[0], &n, nullptr, nullptr);
+                    if (FAILED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &pics))) return S_OK;
+                    std::wstring path = std::wstring(pics) + L"\\Tavrynexo_full_" + std::to_wstring(GetTickCount64()) + L".png";
+                    CoTaskMemFree(pics);
+                    std::ofstream(path, std::ios::binary) << png;
+                    MessageBoxW(g_hwnd, path.c_str(), L"Tavrynexo Browser", MB_OK);
+                    return S_OK;
+                }).Get());
+            return S_OK;
+        }).Get());
+}
+static std::string Hex(const BYTE* b, int n) {
+    std::string s;
+    for (int i = 0; i < n; i++) { char h[3]; sprintf_s(h, "%02x", b[i]); s += h; }
+    return s;
+}
+static std::string NewSalt() {
+    BYTE b[16] = {};
+    BCryptGenRandom(nullptr, b, sizeof(b), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    return Hex(b, sizeof(b));
+}
+// Only a salted PBKDF2 hash of the lock password is stored.
+static std::string Hash(const std::string& pw, const std::string& salt) {
+    BCRYPT_ALG_HANDLE alg; BYTE out[32];
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG) < 0) return "";
+    auto st = BCryptDeriveKeyPBKDF2(alg, (PUCHAR)pw.data(), (ULONG)pw.size(), (PUCHAR)salt.data(), (ULONG)salt.size(), 200000, out, 32, 0);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return st < 0 ? "" : Hex(out, 32);
+}
+static void Wipe(std::function<void()> done) {
+    Query("DELETE FROM history"); SetCfg("session", "{}"); g_closed.clear();
+    ComPtr<ICoreWebView2_13> w13; ComPtr<ICoreWebView2Profile> p; ComPtr<ICoreWebView2Profile2> p2;
+    if (g_ui && SUCCEEDED(g_ui.As(&w13)) && SUCCEEDED(w13->get_Profile(&p)) && SUCCEEDED(p.As(&p2)) &&
+        SUCCEEDED(p2->ClearBrowsingData(static_cast<COREWEBVIEW2_BROWSING_DATA_KINDS>(COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES |
+            COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE | COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY |
+            COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY),
+            Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>([done](HRESULT) -> HRESULT { done(); return S_OK; }).Get()))) return;
+    done();
+}
+static void Permissions(const std::string& origin, int kind) {
+    ComPtr<ICoreWebView2_13> w13; ComPtr<ICoreWebView2Profile> p; ComPtr<ICoreWebView2Profile4> p4;
+    if (!g_ui || FAILED(g_ui.As(&w13)) || FAILED(w13->get_Profile(&p)) || FAILED(p.As(&p4))) return;
+    if (!origin.empty()) {
+        p4->SetPermissionState((COREWEBVIEW2_PERMISSION_KIND)kind, W(origin).c_str(), COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+            Callback<ICoreWebView2SetPermissionStateCompletedHandler>([](HRESULT) -> HRESULT { Permissions("", 0); return S_OK; }).Get());
+        return;
+    }
+    p4->GetNonDefaultPermissionSettings(Callback<ICoreWebView2GetNonDefaultPermissionSettingsCompletedHandler>(
+        [](HRESULT, ICoreWebView2PermissionSettingCollectionView* list) -> HRESULT {
+            UINT32 n = 0;
+            if (list) list->get_Count(&n);
+            json items = json::array();
+            for (UINT32 i = 0; i < n; i++) {
+                ComPtr<ICoreWebView2PermissionSetting> s;
+                if (FAILED(list->GetValueAtIndex(i, &s))) continue;
+                COREWEBVIEW2_PERMISSION_KIND k; COREWEBVIEW2_PERMISSION_STATE st;
+                s->get_PermissionKind(&k); s->get_PermissionState(&st);
+                items.push_back({{"origin", U8(Str(s.Get(), &ICoreWebView2PermissionSetting::get_PermissionOrigin))},
+                                 {"kind", (int)k}, {"allow", st == COREWEBVIEW2_PERMISSION_STATE_ALLOW}});
+            }
+            Post({{"type", "perms"}, {"items", items}});
+            return S_OK;
+        }).Get());
+}
 static void SendList(const std::string& kind) {
+    if (kind == "perms") { Permissions("", 0); return; }
+    if (kind == "privacy") {
+        json j = {{"type", "privacy"}, {"locked", !Cfg("lock").empty()}, {"wipe", Cfg("wipe") == "1"}, {"https", Cfg("https", "1") == "1"}};
+        for (int k = 1; k <= 4; k++) { auto key = "block:" + std::to_string(k); j[key] = Cfg(key) == "1"; }
+        Post(j);
+        return;
+    }
+    if (kind == "downloads") { SendDownloads(); return; }
+    if (kind == "ext") { Extensions("list", ""); return; }
+    if (kind == "qr") {
+        Tab* t = Find(g_active);
+        std::string url = t && !IsNewTab(t->url) ? U8(t->url) : "", cells;
+        int size = 0;
+        if (!url.empty()) try {
+            auto q = qrcodegen::QrCode::encodeText(url.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
+            size = q.getSize();
+            for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) cells += q.getModule(x, y) ? '1' : '0';
+        } catch (const std::exception&) {}
+        Post({{"type", "qr"}, {"url", url}, {"size", size}, {"cells", cells}});
+        return;
+    }
     if (kind == "settings") {
         Post({{"type", "settings"}, {"home", Cfg("home")}, {"engine", Cfg("engine", "google")},
               {"theme", Cfg("theme", "2")}, {"restore", Cfg("restore", "1") == "1"}, {"bar", Cfg("bar", "1") == "1"},
@@ -431,6 +664,7 @@ static void SendList(const std::string& kind) {
         return;
     }
     auto rows = Query(kind == "history" ? "SELECT url,title FROM history ORDER BY id DESC LIMIT 300"
+                                        : kind == "later" ? "SELECT url,title FROM later ORDER BY rowid DESC"
                                         : "SELECT url,title FROM bookmarks ORDER BY rowid DESC");
     json items = json::array();
     for (auto& r : rows) items.push_back({{"url", r[0]}, {"title", r[1]}});
@@ -487,9 +721,57 @@ static void Screenshot() {
             return S_OK;
         }).Get());
 }
+static void SaveNotes() {
+    int n = GetWindowTextLengthW(g_note);
+    std::wstring s(n + 1, 0);
+    GetWindowTextW(g_note, &s[0], n + 1);
+    s.resize(n);
+    SetCfg("notes", U8(s));
+}
+static void Reading(const std::string& cmd) {
+    if (cmd == "notes") { g_notes = !g_notes; Layout(); if (g_notes) SetFocus(g_note); return; }
+    Tab* t = Find(g_active);
+    if (!t || !t->w) return;
+    bool page = !t->url.empty() && !IsNewTab(t->url);
+    if (cmd == "reader" || cmd == "speak") {
+        t->w->ExecuteScript(W(Res(L"TOOLS") + "(\"" + cmd + "\")").c_str(), nullptr);
+    } else if (cmd == "later" && page) {
+        Query("INSERT OR REPLACE INTO later VALUES(?,?)", {U8(t->url), U8(t->title)});
+        MessageBoxW(g_hwnd, L"✓", L"Tavrynexo Browser", MB_OK);
+    } else if (cmd == "notelink" && page) {
+        std::wstring s = L"\r\n" + t->title + L"\r\n" + t->url + L"\r\n";
+        int n = GetWindowTextLengthW(g_note);
+        SendMessageW(g_note, EM_SETSEL, n, n);
+        SendMessageW(g_note, EM_REPLACESEL, TRUE, (LPARAM)s.c_str());
+        SaveNotes(); g_notes = true; Layout();
+    } else if (cmd == "pdf") {
+        auto w7 = Cast<ICoreWebView2_7>(t);
+        if (!w7) return;
+        std::wstring name = t->title.substr(0, 60);
+        for (auto& c : name) if (c < 32 || wcschr(L"\\/:*?\"<>|", c)) c = L'_';
+        wchar_t path[MAX_PATH] = L"";
+        wcscpy_s(path, name.empty() ? L"page" : name.c_str());
+        OPENFILENAMEW o = {};
+        o.lStructSize = sizeof(o); o.hwndOwner = g_hwnd; o.lpstrFilter = L"PDF\0*.pdf\0";
+        o.lpstrFile = path; o.nMaxFile = MAX_PATH; o.lpstrDefExt = L"pdf"; o.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+        if (!GetSaveFileNameW(&o)) return;
+        w7->PrintToPdf(path, nullptr, Callback<ICoreWebView2PrintToPdfCompletedHandler>([](HRESULT hr, BOOL ok) -> HRESULT {
+            MessageBoxW(g_hwnd, SUCCEEDED(hr) && ok ? L"PDF ✓" : L"PDF ✗", L"Tavrynexo Browser", MB_OK);
+            return S_OK;
+        }).Get());
+    }
+}
 static bool Extra(const std::string& cmd, const std::string& v, int id, const json& m) {
     Tab* t = Find(g_active);
     auto pins = [] { std::stable_partition(g_tabs.begin(), g_tabs.end(), [](const std::shared_ptr<Tab>& x) { return x->pinned; }); Push(); };
+    if (cmd == "unlock") {
+        if (Hash(v, Cfg("salt")) != Cfg("lock")) { Post({{"type", "lock"}, {"on", true}, {"error", true}, {"lang", g_lang}}); return true; }
+        g_locked = false;
+        Post({{"type", "lock"}, {"on", false}});
+        if (g_tabs.empty()) Startup(); else { Layout(); Push(); }
+        return true;
+    }
+    if (g_locked && cmd != "ready" && cmd != "winclose" && cmd != "min" && cmd != "max" && cmd != "dark") return true;
     if (cmd == "private") NewTab(NewTabUrl(), nullptr, true);
     else if (cmd == "pin") { if (Tab* x = Find(id)) { x->pinned = !x->pinned; pins(); } }
     else if (cmd == "move") {
@@ -516,6 +798,26 @@ static bool Extra(const std::string& cmd, const std::string& v, int id, const js
     else if (cmd == "drop") { g_drop = std::max(0, std::min(id, 8)); Layout(); }
     else if (cmd == "vert") { g_vert = !g_vert; SetCfg("vert", g_vert ? "1" : "0"); Layout(); Push(); }
     else if (cmd == "tabmenu") PostMessageW(g_hwnd, WM_TABMENU, id, 0);
+    else if (cmd == "reader" || cmd == "speak" || cmd == "pdf" || cmd == "later" || cmd == "notes" || cmd == "notelink") Reading(cmd);
+    else if (cmd == "unlater") { Query("DELETE FROM later WHERE url=?", {v}); SendList("later"); }
+    else if (cmd == "translate") Translate();
+    else if (cmd == "fullshot") FullShot();
+    else if (cmd == "dl") DownloadAction(id, v);
+    else if (cmd == "ext") { if (v == "add") PostMessageW(g_hwnd, WM_EXTADD, 0, 0); else Extensions(v, m.value("eid", "")); }
+    else if (cmd == "opt") { if (v == "wipe" || v == "https" || v.rfind("block:", 0) == 0) SetCfg(v, id ? "1" : "0"); }
+    else if (cmd == "perm") Permissions(v, id);
+    else if (cmd == "setlock") {
+        if (v.empty()) SetCfg("lock", "");
+        else {
+            auto salt = NewSalt(); auto h = Hash(v, salt);
+            if (!h.empty()) { SetCfg("salt", salt); SetCfg("lock", h); }
+        }
+        SendList("privacy");
+    }
+    else if (cmd == "lock") {
+        if (Cfg("lock").empty()) Post({{"type", "openPanel"}, {"kind", "privacy"}});
+        else { g_locked = true; g_panel = false; g_drop = 0; Layout(); if (g_uic) g_uic->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); Push(); }
+    }
     else if (cmd == "min") ShowWindow(g_hwnd, SW_MINIMIZE);
     else if (cmd == "max") ShowWindow(g_hwnd, IsZoomed(g_hwnd) ? SW_RESTORE : SW_MAXIMIZE);
     else if (cmd == "winclose") PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
@@ -616,7 +918,8 @@ static void CreateUI() {
                 }).Get(), &tk);
             g_ui->NavigateToString(W(Res(L"UI")).c_str());
             ApplyTheme();
-            Startup();
+            auto go = [] { if (g_locked) Layout(); else Startup(); };
+            if (Cfg("wipe") == "1") Wipe(go); else go();
             return S_OK;
         }).Get());
 }
@@ -626,12 +929,22 @@ static void ShowMenu() {
         {L"تبويب جديد\tCtrl+T", L"New tab\tCtrl+T", L"new"}, {L"تبويب خفي\tCtrl+Shift+N", L"Private tab\tCtrl+Shift+N", L"private"},
         {L"إعادة فتح تبويب مغلق\tCtrl+Shift+T", L"Reopen closed tab\tCtrl+Shift+T", L"reopen"},
         {L"المفضلة", L"Bookmarks", L"p:bookmarks"}, {L"السجل\tCtrl+H", L"History\tCtrl+H", L"p:history"},
-        {L"التنزيلات", L"Downloads", L"downloads"}, {L"الصفحة الرئيسية", L"Home", L"home"},
+        {L"التنزيلات", L"Downloads", L"p:downloads"}, {L"الصفحة الرئيسية", L"Home", L"home"},
         {L"لقطة شاشة", L"Screenshot", L"shot"}, {L"English", L"العربية", L"lang"}, {L"الإعدادات", L"Settings", L"p:settings"},
-        {L"تبويبات عمودية / أفقية", L"Vertical / horizontal tabs", L"vert"}};
+        {L"تبويبات عمودية / أفقية", L"Vertical / horizontal tabs", L"vert"},
+        {L"وضع القراءة", L"Reading mode", L"reader"}, {L"قراءة بصوت / إيقاف", L"Read aloud / stop", L"speak"},
+        {L"حفظ الصفحة PDF", L"Save page as PDF", L"pdf"}, {L"أضف إلى اقرأ لاحقاً", L"Add to read later", L"later"},
+        {L"قائمة اقرأ لاحقاً", L"Read later list", L"p:later"}, {L"ملاحظات جانبية", L"Side notes", L"notes"},
+        {L"أضف رابط الصفحة للملاحظات", L"Add page link to notes", L"notelink"},
+        {L"ترجمة الصفحة", L"Translate page", L"translate"}, {L"لقطة للصفحة كاملة", L"Full page screenshot", L"fullshot"},
+        {L"رمز QR للرابط", L"QR code for link", L"p:qr"}, {L"الإضافات", L"Extensions", L"p:ext"},
+        {L"الخصوصية", L"Privacy", L"p:privacy"}, {L"قفل المتصفح", L"Lock browser", L"lock"}};
     bool ar = g_lang == "ar";
     HMENU menu = CreatePopupMenu();
-    for (int i = 0; i < (int)std::size(items); i++) AppendMenuW(menu, MF_STRING, i + 1, items[i][ar ? 0 : 1]);
+    HMENU tools = CreatePopupMenu(), util = CreatePopupMenu();
+    for (int i = 0; i < (int)std::size(items); i++) AppendMenuW(i < 11 ? menu : i < 18 ? tools : util, MF_STRING, i + 1, items[i][ar ? 0 : 1]);
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)tools, ar ? L"القراءة والإنتاجية" : L"Reading and productivity");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)util, ar ? L"الأدوات" : L"Tools");
     POINT p; GetCursorPos(&p); SetForegroundWindow(g_hwnd);
     int id = TrackPopupMenu(menu, TPM_RETURNCMD | (ar ? TPM_LAYOUTRTL : 0), p.x, p.y, 0, g_hwnd, nullptr);
     DestroyMenu(menu);
@@ -756,6 +1069,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TABMENU: TabMenu((int)wp); return 0;
     case WM_TIMER: {
+        if (wp == 2) { DestroyWindow(h); return 0; }
         ULONGLONG now = GetTickCount64();
         for (auto& t : g_tabs) {
             if (t->id == g_active || InSplit(t->id) || !t->used) t->used = now;
@@ -763,8 +1077,27 @@ static LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_COMMAND:
+        if ((HWND)lp == g_note && HIWORD(wp) == EN_CHANGE) SaveNotes();
+        return 0;
+    case WM_CTLCOLOREDIT: {
+        static HBRUSH dark = CreateSolidBrush(RGB(48, 48, 48)), light = CreateSolidBrush(RGB(255, 255, 255));
+        SetTextColor((HDC)wp, g_dark ? RGB(230, 230, 230) : RGB(30, 30, 30));
+        SetBkColor((HDC)wp, g_dark ? RGB(48, 48, 48) : RGB(255, 255, 255));
+        return (LRESULT)(g_dark ? dark : light);
+    }
+    case WM_EXTADD: Extensions("add", ""); return 0;
+    case WM_CLOSE:
+        if (g_wiping) return 0;
+        if (g_ui && Cfg("wipe") == "1") {
+            g_wiping = true; ShowWindow(h, SW_HIDE); SetTimer(h, 2, 5000, nullptr);
+            Wipe([] { DestroyWindow(g_hwnd); });
+            return 0;
+        }
+        break;
     case WM_CLOSETAB: CloseTab((int)wp); return 0;
     case WM_KEYCMD:
+        if (g_locked) return 0;
         if (wp == 'T' && lp) Reopen();
         else if (wp == 'N') NewTab(NewTabUrl(), nullptr, true);
         else if (wp == 'T') NewTab(NewTabUrl());
@@ -787,12 +1120,15 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) return 1;
     g_local = base;
     std::wstring dir = g_local + L"\\Tavrynexo Browser";
+    wchar_t pfn[128]; UINT32 len = 128;
+    if (GetCurrentPackageFamilyName(&len, pfn) == ERROR_SUCCESS) dir = g_local + L"\\Packages\\" + pfn + L"\\LocalState";
     CoTaskMemFree(base);
     CreateDirectoryW(dir.c_str(), nullptr);
     if (sqlite3_open(U8(dir + L"\\browser.db").c_str(), &g_db) != SQLITE_OK) return 1;
     Query("CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY,url TEXT,title TEXT,at DATETIME DEFAULT CURRENT_TIMESTAMP)");
     Query("CREATE TABLE IF NOT EXISTS bookmarks(url TEXT PRIMARY KEY,title TEXT)");
     Query("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT)");
+    Query("CREATE TABLE IF NOT EXISTS later(url TEXT PRIMARY KEY,title TEXT)");
     auto lang = Query("SELECT v FROM settings WHERE k='lang'");
     if (!lang.empty()) g_lang = lang[0][0];
 
@@ -801,6 +1137,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     std::ofstream(g_pages + L"\\newtab.html", std::ios::binary) << Res(L"NEWTAB");
 
     g_vert = Cfg("vert") == "1";
+    g_locked = !Cfg("lock").empty();
     WNDCLASSW wc = {};
     wc.lpfnWndProc = Proc; wc.hInstance = hi; wc.lpszClassName = L"TavrynexoWindow";
     wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
@@ -811,9 +1148,17 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
                              CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, nullptr, nullptr, hi, nullptr);
     SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     ShowWindow(g_hwnd, show);
+    g_note = CreateWindowExW(0, L"EDIT", W(Cfg("notes")).c_str(), WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL,
+                             0, 0, 0, 0, g_hwnd, nullptr, hi, nullptr);
+    SendMessageW(g_note, WM_SETFONT, (WPARAM)CreateFontW(-MulDiv(16, GetDpiForWindow(g_hwnd), 96), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                 DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), TRUE);
+    SendMessageW(g_note, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(12, 12));
     SetTimer(g_hwnd, 1, 60000, nullptr);
 
-    HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, (dir + L"\\Profile").c_str(), nullptr,
+    auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
+    ComPtr<ICoreWebView2EnvironmentOptions6> o6;
+    if (SUCCEEDED(options.As(&o6))) o6->put_AreBrowserExtensionsEnabled(TRUE);
+    HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, (dir + L"\\Profile").c_str(), options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [](HRESULT res, ICoreWebView2Environment* env) -> HRESULT {
                 if (SUCCEEDED(res) && env) { g_env = env; CreateUI(); }

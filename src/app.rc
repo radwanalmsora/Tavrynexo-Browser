@@ -1,3 +1,4 @@
 1 ICON "app.ico"
 UI RCDATA "ui.html"
 NEWTAB RCDATA "newtab.html"
+TOOLS RCDATA "tools.js"
