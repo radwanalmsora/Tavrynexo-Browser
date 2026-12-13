@@ -14,4 +14,20 @@ jobs:
           name: TavrynexoBrowser-x64
           path: build/Release/TavrynexoBrowser.exe
           if-no-files-found: error
-          
+      - name: Package MSIX
+        shell: pwsh
+        run: |
+          $sdk = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\makeappx.exe" | Sort-Object FullName | Select-Object -Last 1).DirectoryName
+          New-Item -ItemType Directory -Force pkg | Out-Null
+          Copy-Item msix\* pkg -Recurse -Force
+          Copy-Item build\Release\TavrynexoBrowser.exe pkg
+          & "$sdk\makepri.exe" createconfig /cf priconfig.xml /dq en-US /o
+          & "$sdk\makepri.exe" new /pr pkg /cf priconfig.xml /mn pkg\AppxManifest.xml /of pkg\resources.pri /o
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$sdk\makeappx.exe" pack /d pkg /p TavrynexoBrowser_1.0.0.0_x64.msix /o
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: TavrynexoBrowser-MSIX
+          path: TavrynexoBrowser_1.0.0.0_x64.msix
+          if-no-files-found: error
